@@ -62,7 +62,7 @@ class AuthService {
   }
 
   Future<AuthResult> signInWithGoogle() async {
-    return _signInWithFederated(
+    return _linkOrSignInWithFederated(
       provider: GoogleAuthProvider()..addScope('email')..setCustomParameters({'prompt': 'select_account'}),
       kind: AuthProviderKind.google,
       failureFallback: 'Google 로그인에 실패했습니다.',
@@ -73,7 +73,7 @@ class AuthService {
     final apple = AppleAuthProvider()
       ..addScope('email')
       ..addScope('name');
-    return _signInWithFederated(
+    return _linkOrSignInWithFederated(
       provider: apple,
       kind: AuthProviderKind.apple,
       failureFallback: 'Apple 로그인에 실패했습니다.',
@@ -85,10 +85,68 @@ class AuthService {
   /// with a Cloud Function that exchanges a Kakao token for a custom token.
   Future<AuthResult> signInWithKakao() async {
     final kakao = OAuthProvider(kakaoOidcProviderId);
-    return _signInWithFederated(
+    return _linkOrSignInWithFederated(
       provider: kakao,
       kind: AuthProviderKind.kakao,
       failureFallback: '카카오 로그인에 실패했습니다. Firebase OIDC(oidc.kakao) 설정을 확인해 주세요.',
+    );
+  }
+
+  /// Prefer linking the current anonymous guest so Studio / home stay mounted
+  /// (same UID). Falls back to a full sign-in if the credential is already used.
+  Future<AuthResult> _linkOrSignInWithFederated({
+    required AuthProvider provider,
+    required AuthProviderKind kind,
+    required String failureFallback,
+  }) async {
+    final auth = _auth;
+    if (auth == null) {
+      return const AuthResult.failure(_firebaseNotReadyMessage);
+    }
+    final current = auth.currentUser;
+    if (current != null && current.isAnonymous) {
+      try {
+        final UserCredential credential;
+        if (kIsWeb) {
+          credential = await current.linkWithPopup(provider);
+        } else {
+          credential = await current.linkWithProvider(provider);
+        }
+        final user = credential.user;
+        if (user == null) {
+          return AuthResult.failure(failureFallback);
+        }
+        return AuthResult.success(user, provider: kind);
+      } on FirebaseAuthException catch (error) {
+        if (error.code == 'popup-closed-by-user' ||
+            error.code == 'cancelled-popup-request') {
+          return const AuthResult.failure('로그인이 취소되었습니다.');
+        }
+        if (error.code == 'credential-already-in-use' ||
+            error.code == 'email-already-in-use' ||
+            error.code == 'provider-already-linked') {
+          // Account already exists — full sign-in (UID may change; Studio draft
+          // is restored via StudioDraftPending).
+          return _signInWithFederated(
+            provider: provider,
+            kind: kind,
+            failureFallback: failureFallback,
+          );
+        }
+        return AuthResult.failure(_messageForCode(error.code));
+      } catch (error) {
+        debugPrint('Anonymous link ($kind) error: $error');
+        return _signInWithFederated(
+          provider: provider,
+          kind: kind,
+          failureFallback: failureFallback,
+        );
+      }
+    }
+    return _signInWithFederated(
+      provider: provider,
+      kind: kind,
+      failureFallback: failureFallback,
     );
   }
 

@@ -157,6 +157,15 @@ class PracticeModeScreenState extends State<PracticeModeScreen>
     return 16 / 9;
   }
 
+  void _applyStoredTransform(SavedRoutine routine) {
+    final stored = routine.initialTransform;
+    if (stored != null && stored.length == 16) {
+      _transformationController.value = Matrix4.fromList(List<double>.from(stored));
+    } else {
+      _transformationController.value = Matrix4.identity();
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -167,6 +176,7 @@ class PracticeModeScreenState extends State<PracticeModeScreen>
     _loopsCompleted = 0;
     _segmentFinished = false;
     _isPlaying = false;
+    _applyStoredTransform(_currentRoutine);
     HardwareKeyboard.instance.addHandler(_handlePlaybackSeekKey);
 
     if (_inWidgetTest) {
@@ -645,6 +655,7 @@ class PracticeModeScreenState extends State<PracticeModeScreen>
     _ignoreUntil = DateTime.now().add(const Duration(milliseconds: 600));
     _isSeeking = true;
     _isAdvancing = false;
+    _applyStoredTransform(_currentRoutine);
     setState(() {});
     if (_inWidgetTest) return;
 

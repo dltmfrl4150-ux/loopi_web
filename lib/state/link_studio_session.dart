@@ -352,6 +352,7 @@ class LinkStudioSession extends ChangeNotifier {
     String authorName = '나',
     String category = RoutineCategory.kpop,
     bool isMirrored = false,
+    List<double>? initialTransform,
   }) {
     return SavedRoutine(
       id: id ?? 'rtn_${DateTime.now().microsecondsSinceEpoch}',
@@ -381,6 +382,9 @@ class LinkStudioSession extends ChangeNotifier {
       authorName: authorName,
       category: category,
       isMirrored: isMirrored,
+      initialTransform: initialTransform != null && initialTransform.length == 16
+          ? List<double>.unmodifiable(initialTransform)
+          : null,
     );
   }
 

@@ -73,18 +73,143 @@ void installYoutubeInteropErrorGuard() {
 /// Home keeps Studio in an [IndexedStack], so the same controller (and iframe
 /// cache) survives tab switches. Use [loopiYoutubePlayer] (`keepAlive: true`)
 /// for players that may go offstage inside a scrollable or tab view.
-/// Keeps native controls/logo visible (YouTube API ToS — no opaque chrome overlays).
-YoutubePlayerParams loopiYoutubeParams({bool showControls = true}) {
+///
+/// Captions default off and native chrome is hidden because Loopi uses custom
+/// transport controls plus a [PointerInterceptor] shield over the iframe
+/// (users cannot reach YouTube's CC / quality buttons).
+YoutubePlayerParams loopiYoutubeParams({bool showControls = false}) {
   return YoutubePlayerParams(
     mute: false,
-    // Required for ToS: do not hide native controls.
+    enableCaption: false,
     showControls: showControls,
-    showFullscreenButton: true,
+    showFullscreenButton: false,
+    showVideoAnnotations: false,
     loop: false,
     origin: 'https://www.youtube.com',
     playsInline: true,
     enableJavaScript: true,
     enableKeyboard: true,
+  );
+}
+
+/// Best-effort highest quality + caption unload via the IFrame JS API.
+///
+/// Must run after the iframe `onReady` (quality levels are often empty before
+/// that). `youtube_player_iframe` 5.x has no Dart `setPlaybackQuality`; this
+/// calls the JS API and retries while levels are still unavailable.
+Future<void> preferHighestYoutubeQuality(YoutubePlayerController controller) {
+  return safeYoutubePlayerCall(() async {
+    // Public getters await iframe readiness (same gate as package `_eval`).
+    try {
+      await controller.playbackRate;
+    } catch (_) {}
+    await controller.webViewController.runJavaScript(r'''
+(function () {
+  function pickQuality(levels) {
+    var order = ['highres','hd2160','hd1440','hd1080','hd720','large','medium','small','tiny'];
+    if (!levels || !levels.length) return 'highres';
+    for (var i = 0; i < order.length; i++) {
+      if (levels.indexOf(order[i]) >= 0) return order[i];
+    }
+    for (var j = 0; j < levels.length; j++) {
+      if (levels[j] && levels[j] !== 'auto') return levels[j];
+    }
+    return 'highres';
+  }
+  function apply(attempt) {
+    try {
+      if (typeof player === 'undefined' || !player) {
+        if (attempt < 24) setTimeout(function () { apply(attempt + 1); }, 250);
+        return;
+      }
+      var levels = [];
+      try { levels = player.getAvailableQualityLevels() || []; } catch (e) {}
+      var pick = pickQuality(levels);
+      try { player.setPlaybackQuality(pick); } catch (e) {}
+      try {
+        if (player.unloadModule) {
+          player.unloadModule('captions');
+          player.unloadModule('cc');
+        }
+      } catch (e) {}
+      // Levels often appear only after the first buffer/play — keep trying.
+      var emptyOrAutoOnly = !levels.length || (levels.length === 1 && levels[0] === 'auto');
+      if (emptyOrAutoOnly && attempt < 30) {
+        setTimeout(function () { apply(attempt + 1); }, 400);
+      }
+    } catch (e) {
+      if (attempt < 24) setTimeout(function () { apply(attempt + 1); }, 250);
+    }
+  }
+  apply(0);
+})();
+''');
+  });
+}
+
+const _kLowYoutubeQualities = {
+  'tiny',
+  'small',
+  'medium',
+  'large',
+  'hd720',
+  'auto',
+};
+
+/// Applies highest quality after iframe ready / playing, and again if YouTube
+/// downgrades (common when the embed is briefly laid out small on web).
+void armLoopiYoutubeEmbedPreferences(YoutubePlayerController controller) {
+  var sawReadyState = false;
+  var sawPlaying = false;
+  String? lastQuality;
+  Timer? debounce;
+
+  void schedulePrefer({Duration delay = const Duration(milliseconds: 200)}) {
+    debounce?.cancel();
+    debounce = Timer(delay, () {
+      unawaited(preferHighestYoutubeQuality(controller));
+    });
+  }
+
+  listenYoutubeStream<YoutubePlayerValue>(
+    controller.stream,
+    (value) {
+      final state = value.playerState;
+
+      // First non-idle state ≈ after onReady + content available.
+      if (!sawReadyState &&
+          state != PlayerState.unknown &&
+          state != PlayerState.unStarted) {
+        sawReadyState = true;
+        schedulePrefer();
+      }
+
+      // Quality levels are most reliable once playback/buffering starts.
+      if (!sawPlaying &&
+          (state == PlayerState.playing || state == PlayerState.buffering)) {
+        sawPlaying = true;
+        unawaited(
+          Future<void>.delayed(const Duration(milliseconds: 350), () {
+            unawaited(preferHighestYoutubeQuality(controller));
+          }),
+        );
+        // Second pass after layout / bitrate negotiation settles (web often
+        // starts small then expands, which would otherwise lock ~720p).
+        unawaited(
+          Future<void>.delayed(const Duration(milliseconds: 1200), () {
+            unawaited(preferHighestYoutubeQuality(controller));
+          }),
+        );
+      }
+
+      final quality = value.playbackQuality;
+      if (quality != null && quality != lastQuality) {
+        lastQuality = quality;
+        if (_kLowYoutubeQualities.contains(quality)) {
+          schedulePrefer(delay: const Duration(milliseconds: 500));
+        }
+      }
+    },
   );
 }
 
@@ -101,6 +226,8 @@ String youtubeEmbedUrl(String videoId, {double? startSeconds}) {
   final start = startSeconds;
   return Uri.https('www.youtube.com', '/embed/$id', {
     'enablejsapi': '1',
+    // Hint only — YouTube may ignore; Dart quality arm still required.
+    'vq': 'hd2160',
     if (start != null && start >= 0) 'start': '${start.round()}',
   }).toString();
 }
@@ -141,13 +268,15 @@ YoutubePlayerController createLoopiYoutubeController({
   final end = endSeconds != null && endSeconds.isFinite && start != null && endSeconds > start
       ? endSeconds
       : null;
-  return YoutubePlayerController.fromVideoId(
+  final controller = YoutubePlayerController.fromVideoId(
     videoId: clean,
     autoPlay: autoPlay,
     startSeconds: start,
     endSeconds: end,
     params: loopiYoutubeParams(),
   );
+  armLoopiYoutubeEmbedPreferences(controller);
+  return controller;
 }
 
 /// Guards iframe calls. On Flutter web the controller throws if the player

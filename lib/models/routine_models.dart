@@ -130,6 +130,7 @@ class SavedRoutine {
     this.authorName = '나',
     this.category = RoutineCategory.kpop,
     this.isMirrored = false,
+    this.initialTransform,
   });
 
   final String id;
@@ -147,6 +148,8 @@ class SavedRoutine {
   final String authorName;
   final String category;
   final bool? isMirrored;
+  /// Serialized [Matrix4.storage] (16 doubles) for Studio/Practice zoom+pan.
+  final List<double>? initialTransform;
 
   bool get isMirroredOn => isMirrored ?? false;
 
@@ -195,6 +198,7 @@ class SavedRoutine {
       authorName: json['authorName'] as String? ?? '나',
       category: RoutineCategory.normalize(json['category'] as String?),
       isMirrored: json['isMirrored'] as bool? ?? false,
+      initialTransform: _parseInitialTransform(json['initialTransform']),
     );
   }
 
@@ -214,6 +218,8 @@ class SavedRoutine {
         'authorName': authorName,
         'category': RoutineCategory.normalize(category),
         'isMirrored': isMirrored ?? false,
+        if (initialTransform != null && initialTransform!.length == 16)
+          'initialTransform': initialTransform,
       };
 
   /// Firestore payload without large local media bytes.
@@ -246,6 +252,8 @@ class SavedRoutine {
     bool? isMirrored,
     List<int>? localDataBytes,
     bool clearLocalDataBytes = false,
+    List<double>? initialTransform,
+    bool clearInitialTransform = false,
   }) {
     return SavedRoutine(
       id: id,
@@ -263,8 +271,24 @@ class SavedRoutine {
       authorName: authorName ?? this.authorName,
       category: RoutineCategory.normalize(category ?? this.category),
       isMirrored: isMirrored ?? this.isMirrored ?? false,
+      initialTransform: clearInitialTransform
+          ? null
+          : (initialTransform ?? this.initialTransform),
     );
   }
+}
+
+List<double>? _parseInitialTransform(Object? raw) {
+  if (raw is! List) return null;
+  final values = <double>[];
+  for (final item in raw) {
+    if (item is num) {
+      values.add(item.toDouble());
+    } else {
+      return null;
+    }
+  }
+  return values.length == 16 ? values : null;
 }
 
 @immutable

@@ -30,6 +30,7 @@ import 'my_profile_screen.dart';
 import 'practice_mode_screen.dart';
 import 'practice_screen.dart';
 import 'routine_player_screen.dart';
+import 'social_login_screen.dart';
 import 'user_profile_screen.dart';
 
 enum SelectionMode { none, group, delete }
@@ -274,6 +275,31 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> {
     }
   }
 
+  /// Opens login/sign-up on top of Studio (push). Does not sign out — that
+  /// would dispose Home/Studio and wipe in-progress segment edits.
+  Future<void> _openGuestSignUp() async {
+    if (!mounted) return;
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        fullscreenDialog: true,
+        builder: (loginContext) => SocialLoginScreen(
+          library: widget.library,
+          userState: widget.userState,
+          onContinueAsGuest: () async {
+            if (loginContext.mounted) {
+              Navigator.of(loginContext).pop();
+            }
+          },
+          onAuthSuccess: (_) {
+            if (loginContext.mounted) {
+              Navigator.of(loginContext).pop();
+            }
+          },
+        ),
+      ),
+    );
+  }
+
   void _openLinkStudio({
     SourceType sourceType = SourceType.youtube,
     PlatformFile? file,
@@ -284,7 +310,7 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> {
           library: widget.library,
           sourceType: sourceType,
           file: file,
-          onGuestSignUp: widget.onSignedOut,
+          onGuestSignUp: _openGuestSignUp,
         ),
       ),
     );
@@ -300,7 +326,7 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> {
           sourceType: routine.sourceType,
           localFilePath: routine.localFilePath,
           fileName: routine.fileName,
-          onGuestSignUp: widget.onSignedOut,
+          onGuestSignUp: _openGuestSignUp,
         ),
       ),
     );
@@ -474,7 +500,7 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> {
               library: widget.library,
               embedded: true,
               active: _tabIndex == 1,
-              onGuestSignUp: widget.onSignedOut,
+              onGuestSignUp: _openGuestSignUp,
             ),
             CommunityScreen(
               library: widget.library,

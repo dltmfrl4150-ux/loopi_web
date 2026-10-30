@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:easy_localization/easy_localization.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
@@ -39,8 +41,14 @@ class _AuthGateState extends State<AuthGate> {
 
   Future<void> _bindUser(User user, {AuthProviderKind? provider}) async {
     if (_boundUid == user.uid) return;
+    // Keep HomeDashboard mounted when upgrading guest → full account so the
+    // Studio tab / pushed Studio route is not disposed mid-login.
+    final hadExistingSession = _boundUid != null || _localGuest;
     _boundUid = user.uid;
     _anonymous = user.isAnonymous;
+    if (_localGuest) {
+      _localGuest = false;
+    }
     final kind = provider ?? _providerFromUser(user);
     widget.userState.applyFirebaseUser(
       userId: user.uid,
@@ -51,7 +59,11 @@ class _AuthGateState extends State<AuthGate> {
       anonymous: user.isAnonymous,
       preserveNickname: true,
     );
-    setState(() => _loadingLibrary = true);
+    if (!hadExistingSession) {
+      setState(() => _loadingLibrary = true);
+    } else if (mounted) {
+      setState(() {});
+    }
     final account = await _database.fetchPrivateAccount(user.uid);
     if (!mounted || _boundUid != user.uid) return;
     if (account.readFailed) {
@@ -165,17 +177,21 @@ class _AuthGateState extends State<AuthGate> {
     }
   }
 
+  Widget _homeDashboard() {
+    return HomeDashboardScreen(
+      library: widget.library,
+      userState: widget.userState,
+      onSignedOut: _signOut,
+      onDeletionRequested: _localGuest ? null : _onDeletionRequested,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    if (_localGuest) {
-      return HomeDashboardScreen(
-        library: widget.library,
-        userState: widget.userState,
-        onSignedOut: _signOut,
-      );
-    }
-
     if (!FirebaseBootstrap.initialized) {
+      if (_localGuest) {
+        return _homeDashboard();
+      }
       return SocialLoginScreen(
         library: widget.library,
         userState: widget.userState,
@@ -186,11 +202,26 @@ class _AuthGateState extends State<AuthGate> {
     return StreamBuilder<User?>(
       stream: _auth.authStateChanges(),
       builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting && !snapshot.hasData) {
+        if (snapshot.connectionState == ConnectionState.waiting &&
+            !snapshot.hasData &&
+            !_localGuest) {
           return const _AuthLoadingScreen();
         }
 
         final user = snapshot.data;
+
+        // Local guest shell: keep Home mounted; promote when a real account signs in.
+        if (_localGuest) {
+          if (user != null && !user.isAnonymous) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted && _localGuest) {
+                unawaited(_bindUser(user));
+              }
+            });
+          }
+          return _homeDashboard();
+        }
+
         if (user == null) {
           return SocialLoginScreen(
             library: widget.library,
@@ -199,13 +230,14 @@ class _AuthGateState extends State<AuthGate> {
           );
         }
 
-        if (_boundUid != user.uid || _loadingLibrary) {
-          if (_boundUid != user.uid) {
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (mounted) _bindUser(user);
-            });
+        if (_boundUid != user.uid) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) unawaited(_bindUser(user));
+          });
+          // First bind only: avoid swapping away an existing Home/Studio tree.
+          if (_boundUid == null) {
+            return const _AuthLoadingScreen();
           }
-          return const _AuthLoadingScreen();
         }
 
         if (_hold == _AccountHold.pending || _hold == _AccountHold.blocked) {
@@ -221,18 +253,17 @@ class _AuthGateState extends State<AuthGate> {
             message: 'profile.read_failed'.tr(),
             onRetry: () {
               setState(() => _boundUid = null);
-              _bindUser(user);
+              unawaited(_bindUser(user));
             },
             onSignOut: _signOut,
           );
         }
 
-        return HomeDashboardScreen(
-          library: widget.library,
-          userState: widget.userState,
-          onSignedOut: _signOut,
-          onDeletionRequested: _onDeletionRequested,
-        );
+        if (_boundUid == null) {
+          return const _AuthLoadingScreen();
+        }
+
+        return _homeDashboard();
       },
     );
   }

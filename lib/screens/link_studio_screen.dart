@@ -12,6 +12,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:video_player/video_player.dart';
 import 'package:audioplayers/audioplayers.dart';
+import 'package:pointer_interceptor/pointer_interceptor.dart';
 
 import '../models/routine_models.dart';
 import '../services/auth_service.dart';
@@ -22,6 +23,7 @@ import '../theme/loopi_colors.dart';
 import '../utils/cached_video.dart';
 import '../utils/instant_player_route.dart';
 import '../utils/media_blob.dart';
+import '../utils/studio_draft_pending.dart';
 import '../utils/studio_preview_clock.dart';
 import '../utils/time_format.dart';
 import '../utils/youtube_id.dart';
@@ -34,6 +36,7 @@ import '../widgets/storage_quota_nudge.dart';
 import '../widgets/youtube_safe_dialog.dart';
 import '../utils/storage_quota.dart';
 import 'practice_mode_screen.dart';
+import 'social_login_screen.dart';
 
 const String kDefaultVideoUrl = 'https://www.youtube.com/watch?v=M7lc1UVf-VE';
 
@@ -86,7 +89,7 @@ class LinkStudioScreen extends StatefulWidget {
   final String? fileName;
   final SavedRoutine? editingRoutine;
 
-  /// Ends the anonymous session and returns to the login screen.
+  /// Opens sign-up / login (should [Navigator.push], not sign-out).
   final Future<void> Function()? onGuestSignUp;
 
   bool get isEditMode => editingRoutine != null;
@@ -145,8 +148,12 @@ class _LinkStudioScreenState extends State<LinkStudioScreen> {
   final DatabaseService _database = DatabaseService();
   final ScrollController _routineListHorizontalController = ScrollController();
   final ScrollController _routineListVerticalController = ScrollController();
+  final TransformationController _transformationController = TransformationController();
 
   bool get _youtubeAlive => !_disposing && _youtubeInitialized && mounted;
+
+  List<double> get _currentTransformStorage =>
+      _transformationController.value.storage.toList(growable: false);
 
   Future<T?> _yt<T>(Future<T> Function() action) {
     return safeYoutubePlayerCall(action, isAlive: () => _youtubeAlive);
@@ -187,7 +194,8 @@ class _LinkStudioScreenState extends State<LinkStudioScreen> {
   @override
   void initState() {
     super.initState();
-    final editing = widget.editingRoutine;
+    final pendingDraft = StudioDraftPending.take();
+    final editing = widget.editingRoutine ?? pendingDraft;
     if (editing != null) {
       _videoUrl = editing.videoUrl.isNotEmpty ? editing.videoUrl : kDefaultVideoUrl;
       _videoId = resolveYoutubeVideoId(videoId: editing.videoId, videoUrl: _videoUrl) ??
@@ -195,6 +203,10 @@ class _LinkStudioScreenState extends State<LinkStudioScreen> {
       _urlController.text = _videoUrl;
       _session.loadFromRoutine(editing);
       _isMirrored = editing.isMirroredOn;
+      final stored = editing.initialTransform;
+      if (stored != null && stored.length == 16) {
+        _transformationController.value = Matrix4.fromList(stored);
+      }
     } else {
       _videoUrl = widget.initialVideoUrl;
       _urlController.text = _videoUrl;
@@ -1268,6 +1280,21 @@ class _LinkStudioScreenState extends State<LinkStudioScreen> {
     }
   }
 
+  void _captureStudioDraftForAuth() {
+    final isYoutube = _session.sourceType == SourceType.youtube;
+    StudioDraftPending.capture(
+      _session.toSavedRoutine(
+        name: 'draft',
+        videoUrl: isYoutube ? _videoUrl : '',
+        videoId: isYoutube
+            ? (resolveYoutubeVideoId(videoId: _videoId, videoUrl: _videoUrl) ?? '')
+            : '',
+        isMirrored: _isMirrored ?? false,
+        initialTransform: _currentTransformStorage,
+      ),
+    );
+  }
+
   Future<void> _showGuestSavePrompt() async {
     final signUp = await showYoutubeSafeDialog<bool>(
       context: context,
@@ -1286,12 +1313,37 @@ class _LinkStudioScreenState extends State<LinkStudioScreen> {
       ),
     );
     if (signUp != true || !mounted) return;
+    // Stop preview audio/video before covering Studio with the login route.
+    try {
+      await _pause();
+    } catch (_) {}
+    if (!mounted) return;
+    // Keep in-progress segments if AuthGate remounts after account upgrade.
+    _captureStudioDraftForAuth();
     final signUpAction = widget.onGuestSignUp;
     if (signUpAction != null) {
       await signUpAction();
-      return;
+    } else if (mounted) {
+      // Fallback: push login without signing out (preserves navigator stack).
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          fullscreenDialog: true,
+          builder: (loginContext) => SocialLoginScreen(
+            library: widget.library,
+            onContinueAsGuest: () async {
+              if (loginContext.mounted) Navigator.of(loginContext).pop();
+            },
+            onAuthSuccess: (_) {
+              if (loginContext.mounted) Navigator.of(loginContext).pop();
+            },
+          ),
+        ),
+      );
     }
-    await AuthService().signOut();
+    // Studio State survived the push — drop the safety draft.
+    if (mounted) {
+      StudioDraftPending.clear();
+    }
   }
 
   Future<void> _onSavePressed() async {
@@ -1338,6 +1390,7 @@ class _LinkStudioScreenState extends State<LinkStudioScreen> {
       authorName: overwrite ? editing.authorName : '나',
       category: result.category,
       isMirrored: _isMirrored ?? false,
+      initialTransform: _currentTransformStorage,
     );
 
     try {
@@ -1424,6 +1477,7 @@ class _LinkStudioScreenState extends State<LinkStudioScreen> {
     _videoPlayer?.dispose();
     _audioPlayer?.dispose();
     revokeMediaBlobUrl(_mediaObjectUrl);
+    _transformationController.dispose();
     super.dispose();
   }
 
@@ -1667,19 +1721,58 @@ class _LinkStudioScreenState extends State<LinkStudioScreen> {
   }
 
   Widget _mediaSurface(Widget mediaWidget) {
+    final bool isDesktopWeb = kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.macOS ||
+            defaultTargetPlatform == TargetPlatform.linux);
+
     return ClipRRect(
       borderRadius: BorderRadius.circular(16),
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          ColoredBox(
-            color: Theme.of(context).scaffoldBackgroundColor,
+      child: ColoredBox(
+        color: Theme.of(context).scaffoldBackgroundColor,
+        child: Listener(
+          onPointerSignal: (pointerSignal) {
+            if (pointerSignal is! PointerScrollEvent) return;
+            final dy = pointerSignal.scrollDelta.dy;
+            if (dy == 0) return;
+            final scaleChange = dy < 0 ? 1.1 : 0.9;
+            final matrix = _transformationController.value.clone();
+            final currentScale = matrix.getMaxScaleOnAxis();
+            final targetScale = (currentScale * scaleChange).clamp(1.0, 4.0);
+            final actualScaleChange = targetScale / currentScale;
+            if (actualScaleChange == 1.0) return;
+            final focal = pointerSignal.localPosition;
+            matrix
+              ..translate(focal.dx, focal.dy)
+              ..scale(actualScaleChange, actualScaleChange, 1.0)
+              ..translate(-focal.dx, -focal.dy);
+            _transformationController.value = matrix;
+          },
+          child: InteractiveViewer(
+            transformationController: _transformationController,
+            minScale: 1.0,
+            maxScale: 4.0,
+            panEnabled: true,
+            scaleEnabled: true,
             child: Transform.flip(
               flipX: _isMirrored ?? false,
-              child: mediaWidget,
+              child: isDesktopWeb
+                  ? Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        mediaWidget,
+                        PointerInterceptor(
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            child: const SizedBox.expand(),
+                          ),
+                        ),
+                      ],
+                    )
+                  : mediaWidget,
             ),
           ),
-        ],
+        ),
       ),
     );
   }
